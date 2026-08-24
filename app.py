@@ -20,7 +20,7 @@ REQUIRED_FILES = [
     "adapter_config.json",
 ]
 
-UNSAFE_WEIGHT_EXTENSIONS = (
+UNSAFE_EXTENSIONS = (
     ".bin",
     ".pt",
     ".pth",
@@ -28,25 +28,26 @@ UNSAFE_WEIGHT_EXTENSIONS = (
     ".pickle",
 )
 
+BASE_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+
 MODEL_CARD_PREFIX = "<!-- tds-model-card "
 MODEL_CARD_SUFFIX = "-->"
 
-BASE_REVISION_RE = re.compile(
-    r"^[0-9a-f]{40}$"
-)
-
 
 # ============================================================================
-# JSON / byte helpers
+# Canonical JSON
 # ============================================================================
 
 def compact_json(value):
     """
-    Compact JSON used for all byte-sensitive JSON serialization.
+    Compact JSON.
 
-    IMPORTANT:
-    Do not sort keys here. JSON object key order is significant for the
-    inventory entry requirement and inventoryDigest.
+    Do NOT sort object keys here.
+
+    Inventory object key order is explicitly significant:
+        name, bytes, sha256
+
+    JSON arrays preserve their supplied order.
     """
     return json.dumps(
         value,
@@ -55,75 +56,54 @@ def compact_json(value):
     )
 
 
-def utf8_bytes(value):
+def utf8(value):
     return value.encode("utf-8")
 
 
-def sha256_bytes(value):
+def sha256(value):
     return hashlib.sha256(value).hexdigest()
 
 
 def sha256_text(value):
-    return sha256_bytes(
-        utf8_bytes(value)
-    )
-
-
-def parse_json_file(files, filename):
-    """
-    Return:
-
-        (parsed_value, raw_bytes, error)
-
-    error is None on success.
-    """
-    value = files.get(filename)
-
-    if not isinstance(value, str):
-        return None, None, "INVALID_FILE"
-
-    raw = utf8_bytes(value)
-
-    try:
-        parsed = json.loads(value)
-    except Exception:
-        return None, raw, "INVALID_JSON"
-
-    return parsed, raw, None
+    return sha256(utf8(value))
 
 
 # ============================================================================
-# Policy validation
+# Primitive validation
+# ============================================================================
+
+def nonempty_string(value):
+    return isinstance(value, str) and len(value) > 0
+
+
+def safe_positive_int(value):
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= SAFE_MAX
+    )
+
+
+# ============================================================================
+# Top-level validation
 # ============================================================================
 
 def valid_policy(policy):
     if not isinstance(policy, dict):
         return False
 
-    required = {
-        "requiredSlices",
-        "license",
-        "intendedUse",
-        "limitations",
-    }
-
-    # Policy may contain extra properties, but all four required properties
-    # must exist.
-    if not required.issubset(policy.keys()):
+    if not isinstance(policy.get("requiredSlices"), list):
         return False
 
-    required_slices = policy["requiredSlices"]
+    slices = policy["requiredSlices"]
 
-    if not isinstance(required_slices, list):
-        return False
-
-    if len(required_slices) == 0:
+    if len(slices) == 0:
         return False
 
     seen = set()
 
-    for item in required_slices:
-        if not isinstance(item, str) or len(item) == 0:
+    for item in slices:
+        if not nonempty_string(item):
             return False
 
         if item in seen:
@@ -131,39 +111,38 @@ def valid_policy(policy):
 
         seen.add(item)
 
-    for name in (
+    for field in (
         "license",
         "intendedUse",
         "limitations",
     ):
-        if not isinstance(policy[name], str):
-            return False
-
-        if len(policy[name]) == 0:
+        if not nonempty_string(policy.get(field)):
             return False
 
     return True
 
 
+def valid_files_container(files):
+    return isinstance(files, dict)
+
+
 # ============================================================================
-# Inventory
+# File inventory
 # ============================================================================
 
-def utf8_filename_sort(names):
+def filename_sort_key(name):
     """
-    Sort filenames by UTF-8 byte order.
+    UTF-8 byte ordering.
     """
-    return sorted(
-        names,
-        key=lambda name: name.encode("utf-8"),
-    )
+    return name.encode("utf-8")
 
 
-def recomputed_inventory(files):
+def expected_inventory(files):
     """
-    Recompute the exact inventory expected from the supplied files.
+    Recompute inventory from the supplied files.
 
     inventory.json itself is excluded.
+    Every other supplied file is included.
     """
 
     names = [
@@ -172,88 +151,150 @@ def recomputed_inventory(files):
         if name != "inventory.json"
     ]
 
-    names = utf8_filename_sort(names)
+    names.sort(key=filename_sort_key)
 
-    result = []
+    entries = []
 
     for name in names:
+
         value = files[name]
 
+        # Top-level JSON object keys are strings. Keep this defensive guard.
         if not isinstance(name, str):
             continue
 
         if not isinstance(value, str):
+            # The request contract says files are UTF-8 strings.
+            # Do not manufacture a byte representation for non-strings.
             continue
 
-        raw = utf8_bytes(value)
+        raw = utf8(value)
 
-        # Exact required key order.
-        result.append({
+        # Exact insertion order:
+        # name, bytes, sha256
+        entries.append({
             "name": name,
             "bytes": len(raw),
-            "sha256": sha256_bytes(raw),
+            "sha256": sha256(raw),
         })
 
-    return result
+    return entries
+
+
+def inventory_digest(entries):
+    """
+    SHA-256 of the exact compact JSON representation of the recomputed
+    inventory array.
+    """
+    return sha256_text(
+        compact_json(entries)
+    )
+
+
+def verify_required_files(files, violations):
+    for name in REQUIRED_FILES:
+        if name not in files:
+            violations.add(
+                f"MISSING_FILE:{name}"
+            )
+
+
+def verify_file_values(files, violations):
+    """
+    Every supplied file must be a UTF-8 string.
+    """
+
+    for name, value in files.items():
+
+        if not isinstance(name, str):
+            violations.add(
+                "UNTRACKED_FILE"
+            )
+            continue
+
+        if not isinstance(value, str):
+            violations.add(
+                f"INVALID_FILE:{name}"
+            )
+
+
+def verify_extra_files(files, violations):
+    required = set(REQUIRED_FILES)
+
+    for name in files.keys():
+
+        if name in required:
+            continue
+
+        violations.add(
+            "UNTRACKED_FILE"
+        )
+
+        if isinstance(name, str):
+            lowered = name.lower()
+
+            if any(
+                lowered.endswith(ext)
+                for ext in UNSAFE_EXTENSIONS
+            ):
+                violations.add(
+                    "UNSAFE_WEIGHTS"
+                )
 
 
 def verify_inventory(files, violations):
     """
-    Validate inventory.json and return its digest.
-
-    inventoryDigest is always based on the recomputed inventory array, not
-    the untrusted inventory supplied by the bundle.
+    Validate inventory.json against the exact recomputed inventory.
     """
 
-    expected = recomputed_inventory(files)
+    expected = expected_inventory(files)
 
-    # Digest of the recomputed canonical array.
-    inventory_digest = sha256_text(
-        compact_json(expected)
-    )
+    digest = inventory_digest(expected)
 
     if "inventory.json" not in files:
-        return inventory_digest
+        return digest
 
-    inventory_value = files["inventory.json"]
+    supplied_text = files["inventory.json"]
 
-    if not isinstance(inventory_value, str):
+    if not isinstance(supplied_text, str):
         violations.add(
             "INVALID_FILE:inventory.json"
         )
-        return inventory_digest
+        return digest
 
     try:
         supplied = json.loads(
-            inventory_value
+            supplied_text
         )
     except Exception:
         violations.add(
             "INVALID_JSON:inventory.json"
         )
-        return inventory_digest
+        return digest
 
-    # Must be an array.
     if not isinstance(supplied, list):
         violations.add(
             "INVENTORY_MISMATCH"
         )
-        return inventory_digest
+        return digest
 
-    # Exact compact JSON comparison also enforces:
+    # Exact compact comparison:
     #
-    # - array order
+    # - exact array order
+    # - exact entry count
+    # - exact filenames
+    # - exact byte counts
+    # - exact hashes
     # - exact entry key order
-    # - exact values
-    # - no duplicate/missing entries
-    # - no extra entry properties
+    # - no extra properties
     #
-    # Since Python dict preserves JSON object insertion order, comparing
-    # compact JSON also catches key ordering.
+    # Because Python preserves JSON object insertion order, compact_json()
+    # retains the key order found in the submitted JSON.
     try:
-        supplied_compact = compact_json(
+        actual_compact = compact_json(
             supplied
         )
+
         expected_compact = compact_json(
             expected
         )
@@ -261,97 +302,69 @@ def verify_inventory(files, violations):
         violations.add(
             "INVENTORY_MISMATCH"
         )
-        return inventory_digest
+        return digest
 
-    if supplied_compact != expected_compact:
+    if actual_compact != expected_compact:
         violations.add(
             "INVENTORY_MISMATCH"
         )
 
-    return inventory_digest
+    return digest
 
 
 # ============================================================================
-# Extra / unsafe files
+# JSON file parser
 # ============================================================================
 
-def verify_file_set(files, violations):
-    file_names = list(files.keys())
+def read_json_file(files, name, violations):
+    if name not in files:
+        return None
 
-    for required in REQUIRED_FILES:
-        if required not in files:
-            violations.add(
-                f"MISSING_FILE:{required}"
-            )
+    text = files[name]
 
-    required_set = set(REQUIRED_FILES)
-
-    for filename in file_names:
-
-        if filename in required_set:
-            continue
-
-        # Any additional file is untracked.
+    if not isinstance(text, str):
         violations.add(
-            "UNTRACKED_FILE"
+            f"INVALID_FILE:{name}"
         )
+        return None
 
-        if isinstance(filename, str):
-            lowered = filename.lower()
-
-            for extension in UNSAFE_WEIGHT_EXTENSIONS:
-                if lowered.endswith(extension):
-                    violations.add(
-                        "UNSAFE_WEIGHTS"
-                    )
-                    break
+    try:
+        return json.loads(text)
+    except Exception:
+        violations.add(
+            f"INVALID_JSON:{name}"
+        )
+        return None
 
 
 # ============================================================================
-# adapter_config.json
+# Adapter configuration
 # ============================================================================
 
 def verify_adapter_config(files, violations):
-    if "adapter_config.json" not in files:
-        return None
-
-    value, _, error = parse_json_file(
+    config = read_json_file(
         files,
         "adapter_config.json",
+        violations,
     )
 
-    if error == "INVALID_FILE":
-        violations.add(
-            "INVALID_FILE:adapter_config.json"
-        )
+    if config is None:
         return None
 
-    if error == "INVALID_JSON":
-        violations.add(
-            "INVALID_JSON:adapter_config.json"
-        )
-        return None
-
-    if not isinstance(value, dict):
+    if not isinstance(config, dict):
         violations.add(
             "INVALID_ADAPTER_CONFIG"
         )
         return None
 
-    # r must be a positive safe integer.
-    r = value.get("r")
+    r = config.get("r")
 
-    if not (
-        isinstance(r, int)
-        and not isinstance(r, bool)
-        and 1 <= r <= SAFE_MAX
-    ):
+    if not safe_positive_int(r):
         violations.add(
             "INVALID_ADAPTER_CONFIG"
         )
 
-    # target_modules must be a non-empty unique string array.
-    target_modules = value.get(
+    target_modules = config.get(
         "target_modules"
     )
 
@@ -364,62 +377,60 @@ def verify_adapter_config(files, violations):
     else:
         seen = set()
 
-        for item in target_modules:
-            if not isinstance(item, str):
+        for target in target_modules:
+
+            if not nonempty_string(target):
                 valid_targets = False
                 break
 
-            if len(item) == 0:
+            if target in seen:
                 valid_targets = False
                 break
 
-            if item in seen:
-                valid_targets = False
-                break
-
-            seen.add(item)
+            seen.add(target)
 
     if not valid_targets:
         violations.add(
             "INVALID_ADAPTER_CONFIG"
         )
 
-    return value
+    return config
 
 
 # ============================================================================
-# training_manifest.json
+# Training manifest
 # ============================================================================
 
 def verify_training_manifest(files, violations):
-    if "training_manifest.json" not in files:
-        return None
-
-    value, _, error = parse_json_file(
+    manifest = read_json_file(
         files,
         "training_manifest.json",
+        violations,
     )
 
-    if error == "INVALID_FILE":
-        violations.add(
-            "INVALID_FILE:training_manifest.json"
-        )
+    if manifest is None:
         return None
 
-    if error == "INVALID_JSON":
-        violations.add(
-            "INVALID_JSON:training_manifest.json"
-        )
-        return None
-
-    if not isinstance(value, dict):
+    if not isinstance(manifest, dict):
         violations.add(
             "INVALID_TRAINING_MANIFEST"
         )
         return None
 
+    base_revision = manifest.get(
+        "baseRevision"
+    )
+
+    if (
+        not isinstance(base_revision, str)
+        or BASE_REVISION_RE.fullmatch(base_revision)
+        is None
+    ):
+        violations.add(
+            "MUTABLE_BASE_REVISION"
+        )
+
     required_fields = [
-        "baseRevision",
         "task",
         "datasetDigest",
         "codeDigest",
@@ -428,142 +439,174 @@ def verify_training_manifest(files, violations):
         "evaluationArtifactDigest",
     ]
 
-    valid = True
+    for field in required_fields:
 
-    # Immutable 40-lowercase-hex revision.
-    base_revision = value.get(
-        "baseRevision"
+        value = manifest.get(field)
+
+        if not nonempty_string(value):
+            violations.add(
+                f"MISSING_MANIFEST_FIELD:{field}"
+            )
+
+    return manifest
+
+
+# ============================================================================
+# Artifact hashes
+# ============================================================================
+
+def model_artifact_digest(files, violations):
+    if "adapter_model.safetensors" not in files:
+        return None
+
+    value = files[
+        "adapter_model.safetensors"
+    ]
+
+    if not isinstance(value, str):
+        violations.add(
+            "INVALID_FILE:adapter_model.safetensors"
+        )
+        return None
+
+    return sha256(
+        utf8(value)
     )
 
-    if not isinstance(base_revision, str):
+
+def evaluation_artifact_digest(files, violations):
+    if "evaluation.json" not in files:
+        return None
+
+    value = files[
+        "evaluation.json"
+    ]
+
+    if not isinstance(value, str):
         violations.add(
-            "MUTABLE_BASE_REVISION"
+            "INVALID_FILE:evaluation.json"
         )
-        valid = False
-    elif BASE_REVISION_RE.fullmatch(base_revision) is None:
+        return None
+
+    # IMPORTANT:
+    # Hash the exact UTF-8 bytes of evaluation.json.
+    # Do not parse and reserialize it first.
+    return sha256(
+        utf8(value)
+    )
+
+
+# ============================================================================
+# Lineage / artifact binding
+# ============================================================================
+
+def verify_manifest_artifacts(
+    manifest,
+    actual_model_digest,
+    actual_evaluation_digest,
+    violations,
+):
+    if not isinstance(manifest, dict):
+        return
+
+    expected_model = manifest.get(
+        "modelArtifactDigest"
+    )
+
+    if (
+        actual_model_digest is not None
+        and isinstance(expected_model, str)
+        and expected_model != actual_model_digest
+    ):
         violations.add(
-            "MUTABLE_BASE_REVISION"
+            "MODEL_ARTIFACT_MISMATCH"
         )
-        valid = False
 
-    for field in required_fields[1:]:
-        if not isinstance(value.get(field), str):
-            violations.add(
-                f"MISSING_MANIFEST_FIELD:{field}"
-            )
-            valid = False
-        elif len(value[field]) == 0:
-            violations.add(
-                f"MISSING_MANIFEST_FIELD:{field}"
-            )
-            valid = False
+    expected_evaluation = manifest.get(
+        "evaluationArtifactDigest"
+    )
 
-    if not valid:
-        return value
-
-    return value
+    if (
+        actual_evaluation_digest is not None
+        and isinstance(expected_evaluation, str)
+        and expected_evaluation != actual_evaluation_digest
+    ):
+        violations.add(
+            "EVALUATION_ARTIFACT_MISMATCH"
+        )
 
 
 # ============================================================================
 # Evaluation
 # ============================================================================
 
-def finite_unit_interval(value):
-    """
-    JSON numbers only.
-
-    bool is deliberately excluded because bool is an int subclass in Python.
-    """
-
+def valid_score(value):
     if isinstance(value, bool):
         return False
 
     if not isinstance(value, (int, float)):
         return False
 
-    if not math.isfinite(value):
-        return False
-
-    return 0 <= value <= 1
-
-
-def verify_evaluation(files, policy, model_digest, violations):
-    """
-    Validate evaluation.json.
-
-    Expected semantic structure:
-
-        {
-          "modelArtifactDigest": "...",
-          "aggregate": 0.0,
-          "slices": {
-             "critical": 0.0,
-             ...
-          }
-        }
-
-    Extra evaluation properties are allowed.
-    """
-
-    if "evaluation.json" not in files:
-        return None
-
-    value, raw, error = parse_json_file(
-        files,
-        "evaluation.json",
+    return (
+        math.isfinite(value)
+        and 0 <= value <= 1
     )
 
-    if error == "INVALID_FILE":
-        violations.add(
-            "INVALID_FILE:evaluation.json"
-        )
+
+def verify_evaluation(
+    files,
+    policy,
+    model_digest,
+    violations,
+):
+    evaluation = read_json_file(
+        files,
+        "evaluation.json",
+        violations,
+    )
+
+    if evaluation is None:
         return None
 
-    if error == "INVALID_JSON":
-        violations.add(
-            "INVALID_JSON:evaluation.json"
-        )
-        return None
-
-    if not isinstance(value, dict):
+    if not isinstance(evaluation, dict):
         violations.add(
             "INVALID_EVALUATION"
         )
-        return value
+        return None
 
     # ------------------------------------------------------------------------
-    # Bind evaluation to the model artifact.
+    # Evaluation must bind to the actual model artifact.
     # ------------------------------------------------------------------------
 
-    evaluation_model_digest = value.get(
+    evaluation_model = evaluation.get(
         "modelArtifactDigest"
     )
 
     if (
-        not isinstance(evaluation_model_digest, str)
-        or len(evaluation_model_digest) == 0
+        not isinstance(evaluation_model, str)
+        or len(evaluation_model) == 0
     ):
         violations.add(
             "EVALUATION_DIGEST_MISMATCH"
         )
     elif (
         model_digest is not None
-        and evaluation_model_digest != model_digest
+        and evaluation_model != model_digest
     ):
         violations.add(
             "EVALUATION_DIGEST_MISMATCH"
         )
 
     # ------------------------------------------------------------------------
-    # Aggregate must be finite in [0,1].
+    # Aggregate.
     # ------------------------------------------------------------------------
 
-    if "aggregate" not in value:
+    if "aggregate" not in evaluation:
         violations.add(
             "INVALID_AGGREGATE"
         )
-    elif not finite_unit_interval(
-        value["aggregate"]
+    elif not valid_score(
+        evaluation["aggregate"]
     ):
         violations.add(
             "INVALID_AGGREGATE"
@@ -572,157 +615,60 @@ def verify_evaluation(files, policy, model_digest, violations):
     # ------------------------------------------------------------------------
     # Required slices.
     #
-    # Extra slices are allowed.
+    # The evaluation object may contain additional properties and slices.
     # ------------------------------------------------------------------------
 
-    slices = value.get("slices")
+    slices = evaluation.get(
+        "slices"
+    )
 
     if not isinstance(slices, dict):
-        # Every required slice is missing.
-        for required_slice in policy["requiredSlices"]:
+
+        for name in policy["requiredSlices"]:
             violations.add(
-                f"MISSING_SLICE:{required_slice}"
+                f"MISSING_SLICE:{name}"
             )
 
-        return value
+        return evaluation
 
-    for required_slice in policy["requiredSlices"]:
+    for name in policy["requiredSlices"]:
 
-        if required_slice not in slices:
+        if name not in slices:
             violations.add(
-                f"MISSING_SLICE:{required_slice}"
+                f"MISSING_SLICE:{name}"
             )
             continue
 
-        score = slices[required_slice]
-
-        if not finite_unit_interval(score):
-            violations.add(
-                f"SLICE_RANGE:{required_slice}"
-            )
-
-    return value
-
-
-# ============================================================================
-# Artifact digest / manifest binding
-# ============================================================================
-
-def verify_artifact_bindings(
-    files,
-    manifest,
-    evaluation,
-    violations,
-):
-    model_digest = None
-    evaluation_digest = None
-
-    # ------------------------------------------------------------------------
-    # Model artifact digest.
-    # ------------------------------------------------------------------------
-
-    if "adapter_model.safetensors" in files:
-
-        model_value = files[
-            "adapter_model.safetensors"
-        ]
-
-        if not isinstance(model_value, str):
-            violations.add(
-                "INVALID_FILE:adapter_model.safetensors"
-            )
-        else:
-            model_digest = sha256_bytes(
-                utf8_bytes(model_value)
-            )
-
-    # ------------------------------------------------------------------------
-    # Evaluation artifact digest.
-    #
-    # Exact UTF-8 bytes of evaluation.json.
-    # ------------------------------------------------------------------------
-
-    if "evaluation.json" in files:
-
-        evaluation_value = files[
-            "evaluation.json"
-        ]
-
-        if not isinstance(evaluation_value, str):
-            violations.add(
-                "INVALID_FILE:evaluation.json"
-            )
-        else:
-            evaluation_digest = sha256_bytes(
-                utf8_bytes(evaluation_value)
-            )
-
-    # ------------------------------------------------------------------------
-    # Training manifest modelArtifactDigest.
-    # ------------------------------------------------------------------------
-
-    if isinstance(manifest, dict):
-
-        expected_model = manifest.get(
-            "modelArtifactDigest"
-        )
-
-        if (
-            model_digest is not None
-            and isinstance(expected_model, str)
-            and len(expected_model) > 0
-            and expected_model != model_digest
+        if not valid_score(
+            slices[name]
         ):
             violations.add(
-                "MODEL_ARTIFACT_MISMATCH"
+                f"SLICE_RANGE:{name}"
             )
 
-        expected_evaluation = manifest.get(
-            "evaluationArtifactDigest"
-        )
-
-        if (
-            evaluation_digest is not None
-            and isinstance(expected_evaluation, str)
-            and len(expected_evaluation) > 0
-            and expected_evaluation != evaluation_digest
-        ):
-            violations.add(
-                "EVALUATION_ARTIFACT_MISMATCH"
-            )
-
-    return model_digest, evaluation_digest
+    return evaluation
 
 
 # ============================================================================
-# Model card parsing
+# Model card
 # ============================================================================
 
-def find_model_card_markers(readme):
+def find_markers(readme):
     """
-    Locate exact model-card marker delimiters.
+    Find complete marker regions using the literal delimiters.
 
-    The payload is everything between:
-
-        <!-- tds-model-card
-
-    and the next:
-
-        -->
-
-    Braces inside JSON strings do not affect parsing because we do not scan
-    for braces; json.loads handles the payload.
+    We intentionally do not attempt to parse braces ourselves.
     """
 
-    markers = []
+    result = []
 
-    position = 0
+    cursor = 0
 
     while True:
 
         start = readme.find(
             MODEL_CARD_PREFIX,
-            position,
+            cursor,
         )
 
         if start == -1:
@@ -738,34 +684,28 @@ def find_model_card_markers(readme):
         )
 
         if end == -1:
-            # A marker prefix without a closing delimiter still counts as
-            # one marker whose payload is malformed.
-            markers.append(
-                (
-                    start,
-                    None,
-                    readme[payload_start:],
-                )
-            )
+
+            result.append({
+                "payload": readme[
+                    payload_start:
+                ],
+                "closed": False,
+            })
+
             break
 
-        payload = readme[
-            payload_start:end
-        ]
+        result.append({
+            "payload": readme[
+                payload_start:end
+            ],
+            "closed": True,
+        })
 
-        markers.append(
-            (
-                start,
-                end + len(MODEL_CARD_SUFFIX),
-                payload,
-            )
-        )
-
-        position = (
+        cursor = (
             end + len(MODEL_CARD_SUFFIX)
         )
 
-    return markers
+    return result
 
 
 def verify_model_card(
@@ -777,7 +717,9 @@ def verify_model_card(
     if "README.md" not in files:
         return
 
-    readme = files["README.md"]
+    readme = files[
+        "README.md"
+    ]
 
     if not isinstance(readme, str):
         violations.add(
@@ -785,64 +727,52 @@ def verify_model_card(
         )
         return
 
-    markers = find_model_card_markers(
+    markers = find_markers(
         readme
     )
 
-    # ------------------------------------------------------------------------
     # No marker.
-    # ------------------------------------------------------------------------
-
     if len(markers) == 0:
-
         violations.add(
             "MISSING_MODEL_CARD"
         )
-
         return
 
-    # ------------------------------------------------------------------------
-    # Multiple markers.
-    #
-    # ONLY MODEL_CARD_COUNT is emitted.
-    # ------------------------------------------------------------------------
-
+    # Multiple markers:
+    # emit ONLY MODEL_CARD_COUNT.
     if len(markers) > 1:
-
         violations.add(
             "MODEL_CARD_COUNT"
         )
-
         return
 
-    # ------------------------------------------------------------------------
-    # Exactly one marker.
-    # ------------------------------------------------------------------------
+    marker = markers[0]
 
-    payload = markers[0][2]
+    # Unterminated marker cannot be valid JSON marker.
+    if not marker["closed"]:
+        violations.add(
+            "INVALID_MODEL_CARD"
+        )
+        return
 
     try:
         card = json.loads(
-            payload
+            marker["payload"]
         )
     except Exception:
-
         violations.add(
             "INVALID_MODEL_CARD"
         )
-
         return
 
     if not isinstance(card, dict):
-
         violations.add(
             "INVALID_MODEL_CARD"
         )
-
         return
 
     # ------------------------------------------------------------------------
-    # Compare required machine/card/policy fields.
+    # Required card fields must match manifest/policy.
     # ------------------------------------------------------------------------
 
     if not isinstance(manifest, dict):
@@ -853,14 +783,24 @@ def verify_model_card(
 
     expected = {
         "task": manifest.get("task"),
-        "baseRevision": manifest.get("baseRevision"),
-        "datasetDigest": manifest.get("datasetDigest"),
+        "baseRevision": manifest.get(
+            "baseRevision"
+        ),
+        "datasetDigest": manifest.get(
+            "datasetDigest"
+        ),
         "modelArtifactDigest": manifest.get(
             "modelArtifactDigest"
         ),
-        "license": policy.get("license"),
-        "intendedUse": policy.get("intendedUse"),
-        "limitations": policy.get("limitations"),
+        "license": policy.get(
+            "license"
+        ),
+        "intendedUse": policy.get(
+            "intendedUse"
+        ),
+        "limitations": policy.get(
+            "limitations"
+        ),
     }
 
     for field, expected_value in expected.items():
@@ -872,56 +812,68 @@ def verify_model_card(
             violations.add(
                 "MODEL_CARD_MISMATCH"
             )
-            break
+            return
 
 
 # ============================================================================
-# Main verifier
+# Complete verification
 # ============================================================================
 
-def verify_bundle(body):
+def verify(body):
+    policy = body["policy"]
+    files = body["files"]
+
     violations = set()
 
-    policy = body.get("policy")
-    files = body.get("files")
+    # ------------------------------------------------------------------------
+    # Policy.
+    # ------------------------------------------------------------------------
 
-    # This function is only called after top-level input validation.
-    # Still keep the guards for safety.
     if not valid_policy(policy):
         violations.add(
             "INVALID_POLICY"
         )
 
-    if not isinstance(files, dict):
-        # Top-level INVALID_INPUT is handled by the endpoint.
-        return {
-            "decision": "reject",
-            "violations": [
-                "INVALID_POLICY"
-            ],
-            "inventoryDigest": "",
-        }
-
     # ------------------------------------------------------------------------
-    # File set.
+    # Required files.
     # ------------------------------------------------------------------------
 
-    verify_file_set(
+    verify_required_files(
+        files,
+        violations,
+    )
+
+    # ------------------------------------------------------------------------
+    # Every supplied file must be a UTF-8 string.
+    # ------------------------------------------------------------------------
+
+    verify_file_values(
+        files,
+        violations,
+    )
+
+    # ------------------------------------------------------------------------
+    # Extras and unsafe weight extensions.
+    # ------------------------------------------------------------------------
+
+    verify_extra_files(
         files,
         violations,
     )
 
     # ------------------------------------------------------------------------
     # Inventory.
+    #
+    # Do this independently even when other files are invalid.
     # ------------------------------------------------------------------------
 
-    inventory_digest = verify_inventory(
+    digest = verify_inventory(
         files,
         violations,
     )
 
     # ------------------------------------------------------------------------
-    # Parse adapter config.
+    # Adapter config.
     # ------------------------------------------------------------------------
 
     verify_adapter_config(
@@ -930,7 +882,7 @@ def verify_bundle(body):
     )
 
     # ------------------------------------------------------------------------
-    # Parse training manifest.
+    # Training manifest.
     # ------------------------------------------------------------------------
 
     manifest = verify_training_manifest(
@@ -939,31 +891,45 @@ def verify_bundle(body):
     )
 
     # ------------------------------------------------------------------------
-    # Artifact digests and manifest bindings.
+    # Exact artifact bytes.
     # ------------------------------------------------------------------------
 
-    model_digest, evaluation_digest = (
-        verify_artifact_bindings(
+    actual_model_digest = model_artifact_digest(
+        files,
+        violations,
+    )
+
+    actual_evaluation_digest = (
+        evaluation_artifact_digest(
             files,
-            manifest,
-            None,
             violations,
         )
     )
 
     # ------------------------------------------------------------------------
-    # Evaluation.
+    # Manifest artifact binding.
     # ------------------------------------------------------------------------
 
-    evaluation = verify_evaluation(
-        files,
-        policy,
-        model_digest,
+    verify_manifest_artifacts(
+        manifest,
+        actual_model_digest,
+        actual_evaluation_digest,
         violations,
     )
 
     # ------------------------------------------------------------------------
-    # Model-card consistency.
+    # Evaluation binding and scores.
+    # ------------------------------------------------------------------------
+
+    verify_evaluation(
+        files,
+        policy,
+        actual_model_digest,
+        violations,
+    )
+
+    # ------------------------------------------------------------------------
+    # Model card.
     # ------------------------------------------------------------------------
 
     verify_model_card(
@@ -974,22 +940,22 @@ def verify_bundle(body):
     )
 
     # ------------------------------------------------------------------------
-    # Deterministic violation ordering.
+    # Deterministic UTF-8 violation ordering.
     # ------------------------------------------------------------------------
 
-    sorted_violations = sorted(
+    ordered = sorted(
         violations,
-        key=lambda code: code.encode("utf-8"),
+        key=lambda x: x.encode("utf-8"),
     )
 
     return {
         "decision": (
             "admit"
-            if len(sorted_violations) == 0
+            if len(ordered) == 0
             else "reject"
         ),
-        "violations": sorted_violations,
-        "inventoryDigest": inventory_digest,
+        "violations": ordered,
+        "inventoryDigest": digest,
     }
 
 
@@ -998,10 +964,10 @@ def verify_bundle(body):
 # ============================================================================
 
 @app.post("/verify-bundle")
-async def verify_bundle_endpoint(request: Request):
+async def verify_bundle(request: Request):
 
     # ------------------------------------------------------------------------
-    # Parse JSON.
+    # JSON parsing.
     # ------------------------------------------------------------------------
 
     try:
@@ -1015,15 +981,22 @@ async def verify_bundle_endpoint(request: Request):
         )
 
     # ------------------------------------------------------------------------
-    # Top-level input validation.
+    # Top-level request.
     #
-    # Missing policy or non-object files must return exactly:
-    #
+    # Specifically required:
+    # missing policy or non-object files => HTTP 400 exactly:
     # {"error":"INVALID_INPUT"}
     # ------------------------------------------------------------------------
 
     if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "INVALID_INPUT"
+            },
+        )
 
+    if "policy" not in body:
         return JSONResponse(
             status_code=400,
             content={
@@ -1032,10 +1005,17 @@ async def verify_bundle_endpoint(request: Request):
         )
 
     if not isinstance(
-        body.get("policy"),
+        body["policy"],
         dict,
     ):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "INVALID_INPUT"
+            },
+        )
 
+    if "files" not in body:
         return JSONResponse(
             status_code=400,
             content={
@@ -1044,10 +1024,9 @@ async def verify_bundle_endpoint(request: Request):
         )
 
     if not isinstance(
-        body.get("files"),
+        body["files"],
         dict,
     ):
-
         return JSONResponse(
             status_code=400,
             content={
@@ -1056,41 +1035,14 @@ async def verify_bundle_endpoint(request: Request):
         )
 
     # ------------------------------------------------------------------------
-    # Policy validation.
-    #
-    # Invalid policy is a normal verification violation, not HTTP 400.
+    # Normal verification response.
     # ------------------------------------------------------------------------
 
-    if not valid_policy(
-        body["policy"]
-    ):
-
-        return {
-            "decision": "reject",
-            "violations": [
-                "INVALID_POLICY"
-            ],
-            "inventoryDigest": "",
-        }
-
-    # ------------------------------------------------------------------------
-    # Files must map filenames to UTF-8 strings.
-    #
-    # A non-string file value is an invalid file entry, but the endpoint
-    # itself remains a normal verification response.
-    # ------------------------------------------------------------------------
-
-    files = body["files"]
-
-    result = verify_bundle(
-        body
-    )
-
-    return result
+    return verify(body)
 
 
 # ============================================================================
-# Health endpoint
+# Health
 # ============================================================================
 
 @app.get("/")
